@@ -246,6 +246,34 @@ func TestStreamControl(t *testing.T) {
 	}
 }
 
+func TestAction4ConfigAckFallbackStartsRTMP(t *testing.T) {
+	mock := &MockConn{}
+	client := newTestClient(mock)
+	client.Config = Config{
+		RTMPURL: "rtmp://127.0.0.1/live/test",
+		Res:     ble.Resolution1080p,
+		FPS:     ble.Framerate30,
+		Bitrate: 6000,
+	}
+	client.State = StateConfiguring
+	client.lastPacket = []byte{0x55, 0x01}
+	client.lastTxTime = time.Now().Add(-txTimeout - time.Second)
+	client.attempts = maxRetries
+
+	if err := client.checkRetry(); err != nil {
+		t.Fatalf("checkRetry returned error: %v", err)
+	}
+	if client.State != StateStartingRTMP {
+		t.Fatalf("expected fallback to StateStartingRTMP, got %v", client.State)
+	}
+	if len(mock.SentData) != 1 {
+		t.Fatalf("expected one RTMP request, got %d writes", len(mock.SentData))
+	}
+	if len(mock.SentData[0]) < 11 || mock.SentData[0][9] != 0x08 || mock.SentData[0][10] != 0x78 {
+		t.Fatalf("expected RTMP start command, got %x", mock.SentData[0])
+	}
+}
+
 func TestDisconnect(t *testing.T) {
 	mock := &MockConn{}
 	client := newTestClient(mock)

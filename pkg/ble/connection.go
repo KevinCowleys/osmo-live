@@ -30,8 +30,31 @@ type Connection struct {
 	Name           string
 	Model          DjiDeviceModel
 	ReadChar       *bluetooth.DeviceCharacteristic // fff4 (Notify)
-	WriteChar      *bluetooth.DeviceCharacteristic // fff3 (Write)
+	WriteChar      *bluetooth.DeviceCharacteristic // fff5 (Write; fff3 fallback)
 	NotifyCallback func([]byte)
+}
+
+const (
+	osmoServiceUUID = "fff0"
+	// Action 4 units observed during the RTMP investigation expose FFF5 as
+	// the write characteristic. FFF3 is retained for older/variant units.
+	osmoWriteUUID       = "fff5"
+	osmoLegacyWriteUUID = "fff3"
+	osmoNotifyUUID      = "fff4"
+)
+
+func characteristicKind(uuid string) string {
+	uuid = strings.ToLower(uuid)
+	switch {
+	case strings.Contains(uuid, osmoWriteUUID):
+		return osmoWriteUUID
+	case strings.Contains(uuid, osmoLegacyWriteUUID):
+		return osmoLegacyWriteUUID
+	case strings.Contains(uuid, osmoNotifyUUID):
+		return osmoNotifyUUID
+	default:
+		return ""
+	}
 }
 
 // Scan for DJI devices until context timeout.
@@ -199,9 +222,10 @@ func (c *Connection) discoverServices() error {
 		return fmt.Errorf("failed to discover services: %w", err)
 	}
 
-	// Find fff0 Service -> fff3 (Write) & fff4 (Notify)
+	// Find the Osmo service. Action 4 uses FFF5 for writes; FFF3 is a
+	// compatibility fallback used by some older/variant devices.
 	for _, srv := range srvs {
-		if !strings.Contains(srv.UUID().String(), "fff0") {
+		if !strings.Contains(strings.ToLower(srv.UUID().String()), osmoServiceUUID) {
 			continue
 		}
 
@@ -211,11 +235,17 @@ func (c *Connection) discoverServices() error {
 		}
 
 		for _, char := range chars {
-			uuid := char.UUID().String()
-			if strings.Contains(uuid, "fff3") {
+			switch characteristicKind(char.UUID().String()) {
+			case osmoWriteUUID:
 				cCopy := char
 				c.WriteChar = &cCopy
-			} else if strings.Contains(uuid, "fff4") {
+			case osmoLegacyWriteUUID:
+				if c.WriteChar != nil {
+					continue
+				}
+				cCopy := char
+				c.WriteChar = &cCopy
+			case osmoNotifyUUID:
 				cCopy := char
 				c.ReadChar = &cCopy
 			}
@@ -223,7 +253,7 @@ func (c *Connection) discoverServices() error {
 	}
 
 	if c.WriteChar == nil || c.WriteChar.UUID().String() == "" {
-		return fmt.Errorf("could not find write characteristic (fff3)")
+		return fmt.Errorf("could not find write characteristic (%s/%s)", osmoWriteUUID, osmoLegacyWriteUUID)
 	}
 
 	if c.ReadChar == nil || c.ReadChar.UUID().String() == "" {
@@ -234,11 +264,20 @@ func (c *Connection) discoverServices() error {
 }
 
 func (c *Connection) Send(data []byte) error {
+	if c.WriteChar == nil {
+		return fmt.Errorf("BLE write characteristic is not available")
+	}
 	_, err := c.WriteChar.WriteWithoutResponse(data)
-	return err
+	if err != nil {
+		return fmt.Errorf("BLE write on %s failed: %w", characteristicKind(c.WriteChar.UUID().String()), err)
+	}
+	return nil
 }
 
 func (c *Connection) Subscribe(callback func([]byte)) error {
+	if c.ReadChar == nil {
+		return fmt.Errorf("BLE notify characteristic is not available")
+	}
 	c.NotifyCallback = callback
 	return c.ReadChar.EnableNotifications(func(buf []byte) {
 		if c.NotifyCallback != nil {
@@ -250,6 +289,9 @@ func (c *Connection) Subscribe(callback func([]byte)) error {
 }
 
 func (c *Connection) Read() ([]byte, error) {
+	if c.ReadChar == nil {
+		return nil, fmt.Errorf("BLE notify characteristic is not available")
+	}
 	buf := make([]byte, 255)
 	n, err := c.ReadChar.Read(buf)
 	if err != nil {

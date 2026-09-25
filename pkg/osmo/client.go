@@ -203,11 +203,12 @@ func (c *Client) Connect(address string) {
 		c.Log.Println("Starting pairing...")
 		pkt, _ := commands.ConstructPairingPacket()
 		b, _ := pkt.Encode()
-
-		c.sendValid(b)
-
+		// Set the state before writing. Some adapters deliver the initial
+		// notification synchronously from the write, and that response must be
+		// interpreted as a pairing response rather than a second request.
 		c.State = StatePairing
 		c.pushUpdate(Update{Type: UpdateStateChange, Payload: StatePairing})
+		c.sendValid(b)
 	}()
 }
 
@@ -260,7 +261,10 @@ func (c *Client) run(ready chan struct{}) {
 
 func (c *Client) subscribe() error {
 	return c.Conn.Subscribe(func(data []byte) {
-		c.events <- data
+		select {
+		case c.events <- data:
+		case <-c.done:
+		}
 	})
 }
 
@@ -409,12 +413,25 @@ func (c *Client) checkRetry() error {
 	}
 
 	if c.attempts >= maxRetries {
+		// Some Action 4 firmware versions apply the stabilization/config packet
+		// but do not emit the expected acknowledgement. Continue with the
+		// stream request instead of getting stuck in StateConfiguring.
+		if c.State == StateConfiguring {
+			c.Log.Println("> Config acknowledgement missing; requesting RTMP stream.")
+			c.reset()
+			c.startRTMP()
+			return nil
+		}
 		return fmt.Errorf("timeout: device didn't respond")
 	}
 
 	c.attempts++
 	c.Log.Printf("> No response yet... Retry %d/%d... \n", c.attempts, maxRetries)
-	c.Conn.Send(c.lastPacket)
+	if err := c.Conn.Send(c.lastPacket); err != nil {
+		// Keep the packet pending so the next tick can retry it. Do not log the
+		// packet: Wi-Fi credentials and RTMP URLs can be embedded in payloads.
+		c.Log.Printf("BLE retry failed: %v\n", err)
+	}
 	c.lastTxTime = time.Now()
 
 	return nil
@@ -504,10 +521,14 @@ func (c *Client) sendValid(data []byte) {
 	if c.Conn == nil {
 		return
 	}
-	c.lastPacket = data
+	// Keep an owned copy because command buffers may be reused by callers.
+	c.lastPacket = append(c.lastPacket[:0], data...)
 	c.lastTxTime = time.Now()
 	c.attempts = 0
-	c.Conn.Send(data)
+	if err := c.Conn.Send(c.lastPacket); err != nil {
+		// Do not include packet bytes in logs; several commands carry secrets.
+		c.Log.Printf("BLE send failed: %v\n", err)
+	}
 }
 
 func (c *Client) reset() {

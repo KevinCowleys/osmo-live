@@ -9,6 +9,11 @@ Should work with:
 Personally tested with:
 - Osmo Action 4
 
+The direct BLE transport uses service `FFF0`, camera notifications on `FFF4`,
+and writes on `FFF5` for the tested Action 4. `FFF3` remains as a fallback for
+older or variant devices. See [`docs/action4-rtmp.md`](docs/action4-rtmp.md)
+for the redacted protocol sequence and contribution notes.
+
 ## Usage
 
 ### CLI
@@ -61,6 +66,10 @@ Want to build your own tool? Check out the [examples/](examples/) folder.
 | `-connect-only` | false | Connect and idle. Press Enter to start stream. |
 | `-scan` | false | List devices. Use with other flags to select & connect interactively. |
 | `-device` | | Connect to specific BLE Address (e.g. `AA:BB:CC...`). |
+
+Wi-Fi credentials are sent to the camera as part of the DJI control protocol.
+Keep them in environment variables or another secret store; do not paste them
+into logs, issues, examples, or commits.
 
 ## Credits
 
