@@ -11,9 +11,9 @@ func ConstructPairingPacket() (*protocol.Packet, error) {
 	payload := []byte{0x20}
 	payload = append(payload, []byte("284ae5b8d76b3375a04a6417ad71bea3")...)
 
-	// Default pin code "love"
+	// Token shown on camera screen for approval (osmosis uses "osmo")
 	payload = append(payload, 0x04)
-	payload = append(payload, []byte("love")...)
+	payload = append(payload, []byte("osmo")...)
 
 	return &protocol.Packet{
 		Target:     0x0702,

@@ -29,8 +29,9 @@ type Connection struct {
 	Device         bluetooth.Device
 	Name           string
 	Model          DjiDeviceModel
-	ReadChar       *bluetooth.DeviceCharacteristic // fff4 (Notify)
-	WriteChar      *bluetooth.DeviceCharacteristic // fff3 (Write)
+	ReadChar       *bluetooth.DeviceCharacteristic // fff4 (Notify + arm)
+	WriteChar      *bluetooth.DeviceCharacteristic // fff5 (DUML WriteWithoutResponse)
+	ArmChar        *bluetooth.DeviceCharacteristic // fff4 (arm write)
 	NotifyCallback func([]byte)
 }
 
@@ -170,6 +171,22 @@ func Connect(address string) (*Connection, error) {
 		}
 	}
 
+	if identifiedModel == DjiModelUnknown {
+		// Pocket 3 often advertises no manufacturer data; the local name is authoritative.
+		switch name := deviceToConnect.LocalName(); {
+		case strings.Contains(name, "Pocket3"):
+			identifiedModel = DjiModelOsmoPocket3
+		case strings.Contains(name, "Action3"):
+			identifiedModel = DjiModelOsmoAction3
+		case strings.Contains(name, "Action4"):
+			identifiedModel = DjiModelOsmoAction4
+		case strings.Contains(name, "Action5"):
+			identifiedModel = DjiModelOsmoAction5Pro
+		case strings.Contains(name, "Action6"):
+			identifiedModel = DjiModelOsmoAction6
+		}
+	}
+
 	fmt.Printf("Connecting to %s...\n", deviceToConnect.LocalName())
 	device, err := adapter.Connect(deviceToConnect.Address, bluetooth.ConnectionParams{})
 	if err != nil {
@@ -199,7 +216,7 @@ func (c *Connection) discoverServices() error {
 		return fmt.Errorf("failed to discover services: %w", err)
 	}
 
-	// Find fff0 Service -> fff3 (Write) & fff4 (Notify)
+	// Find fff0 Service -> fff4 (notify/arm) & fff5 (DUML write)
 	for _, srv := range srvs {
 		if !strings.Contains(srv.UUID().String(), "fff0") {
 			continue
@@ -212,18 +229,23 @@ func (c *Connection) discoverServices() error {
 
 		for _, char := range chars {
 			uuid := char.UUID().String()
-			if strings.Contains(uuid, "fff3") {
+			if strings.Contains(uuid, "fff5") {
 				cCopy := char
 				c.WriteChar = &cCopy
 			} else if strings.Contains(uuid, "fff4") {
 				cCopy := char
 				c.ReadChar = &cCopy
+				c.ArmChar = &cCopy
 			}
 		}
 	}
 
 	if c.WriteChar == nil || c.WriteChar.UUID().String() == "" {
-		return fmt.Errorf("could not find write characteristic (fff3)")
+		return fmt.Errorf("could not find write characteristic (fff5)")
+	}
+
+	if c.ArmChar == nil || c.ArmChar.UUID().String() == "" {
+		return fmt.Errorf("could not find arm characteristic (fff4)")
 	}
 
 	if c.ReadChar == nil || c.ReadChar.UUID().String() == "" {
@@ -231,6 +253,16 @@ func (c *Connection) discoverServices() error {
 	}
 
 	return nil
+}
+
+// ArmPairing writes [0x01, 0x00] to fff4 to put the camera into pairing mode
+// (required for the on-screen approval prompt on Pocket 3).
+func (c *Connection) ArmPairing() error {
+	if c.ArmChar == nil {
+		return fmt.Errorf("arm characteristic not available")
+	}
+	_, err := c.ArmChar.WriteWithoutResponse([]byte{0x01, 0x00})
+	return err
 }
 
 func (c *Connection) Send(data []byte) error {

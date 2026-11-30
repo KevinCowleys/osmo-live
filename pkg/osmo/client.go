@@ -25,6 +25,7 @@ const (
 	StateWiFi
 	StateConfiguring
 	StateStartingRTMP
+	StateConfirming
 	StateStreaming
 )
 
@@ -70,6 +71,7 @@ func Scan(duration time.Duration) ([]DiscoveredDevice, error) {
 }
 
 type Conn interface {
+	ArmPairing() error
 	Send(data []byte) error
 	Subscribe(func([]byte)) error
 	Read() ([]byte, error)
@@ -194,21 +196,34 @@ func (c *Client) Connect(address string) {
 		c.Conn = conn
 		c.Log.Printf("Connected to %s\n", conn.Name())
 
+		// Enter pairing before the reader starts. A notification handled while
+		// still StateConnecting sends its own pair packet and can reach Idle
+		// (and then Preparing) before the assignment below used to run, which
+		// stomped that later state back to Pairing and abandoned the stream.
+		c.State = StatePairing
+		c.pushUpdate(Update{Type: UpdateStateChange, Payload: StatePairing})
+
 		// Sync channel to make sure we're subscribed before sending packets
 		ready := make(chan struct{})
 		go c.run(ready)
 		<-ready
 
-		// Start the handshake sequence
+		// Arm pairing (write [0x01, 0x00] to fff4) so the camera shows the approval prompt
 		c.Log.Println("Starting pairing...")
+		if err := c.Conn.ArmPairing(); err != nil {
+			c.Log.Printf("Arm pairing failed (continuing): %v\n", err)
+		}
+		time.Sleep(200 * time.Millisecond)
+
 		pkt, _ := commands.ConstructPairingPacket()
 		b, _ := pkt.Encode()
 
 		c.sendValid(b)
-
-		c.State = StatePairing
-		c.pushUpdate(Update{Type: UpdateStateChange, Payload: StatePairing})
 	}()
+}
+
+func (w *BleWrapper) ArmPairing() error {
+	return w.Connection.ArmPairing()
 }
 
 func (w *BleWrapper) Name() string {
@@ -300,6 +315,13 @@ func (c *Client) checkBattery(data []byte) {
 }
 
 func (c *Client) stateMachine(data []byte) {
+	if len(data) >= 11 && data[0] == 0x55 && data[8]&0x80 != 0 {
+		payload := data[11:]
+		if len(payload) > 8 {
+			payload = payload[:8]
+		}
+		c.Log.Printf("> rx state=%d seq=%02x%02x type=%02x%02x%02x payload=%x\n", c.State, data[6], data[7], data[8], data[9], data[10], payload)
+	}
 	switch c.State {
 	case StateConnecting:
 		c.Log.Println("> Pairing...")
@@ -385,7 +407,19 @@ func (c *Client) stateMachine(data []byte) {
 			return
 		}
 		c.reset()
-		c.Log.Println("> Stream Requested. Monitoring.")
+		c.Log.Println("> RTMP configured. Sending start...")
+		pkt, _ := commands.ConstructStartStreamingPacket()
+		b, _ := pkt.Encode()
+		c.sendValid(b)
+		c.State = StateConfirming
+		c.pushUpdate(Update{Type: UpdateStateChange, Payload: StateConfirming})
+
+	case StateConfirming:
+		if !c.isSeq(data, 0xc9, 0xea) {
+			return
+		}
+		c.reset()
+		c.Log.Println("> Stream started. Monitoring.")
 		c.State = StateStreaming
 		c.pushUpdate(Update{Type: UpdateStateChange, Payload: StateStreaming})
 	}
